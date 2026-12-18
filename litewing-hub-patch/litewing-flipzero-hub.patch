@@ -1,0 +1,153 @@
+--- wifi_esp32.orig.c	2026-12-18 21:23:58
++++ wifi_esp32.c	2026-12-18 21:23:58
+@@ -3,6 +3,7 @@
+ #include "config.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
++#include "freertos/event_groups.h"
+ 
+ #include "esp_system.h"
+ #include "esp_wifi.h"
+@@ -26,6 +27,24 @@
+ #include "espnow_ctrl.h"
+ #include "espnow_utils.h"
+ 
++// ---- flipzero hub ----
++// At power-up the drone first tries to join the flipzero hub network. If it
++// can't within HUB_JOIN_TIMEOUT_MS it creates its own network as before.
++// On the hub it keeps 192.168.43.42, so apps and cflib work unchanged.
++#ifndef HUB_SSID
++#define HUB_SSID                "flipzero-hub"
++#endif
++#ifndef HUB_PASSWORD
++#define HUB_PASSWORD            "flipzero"
++#endif
++#ifndef HUB_JOIN_TIMEOUT_MS
++#define HUB_JOIN_TIMEOUT_MS     6000
++#endif
++#define HUB_CONNECTED_BIT       BIT0
++static EventGroupHandle_t hubEvents;
++static bool hubJoining = false;  // first join attempt in progress
++static bool hubMode = false;     // running on the hub network
++
+ #define UDP_SERVER_PORT         2390
+ #define UDP_SERVER_BUFSIZE      64
+ 
+@@ -67,7 +86,17 @@
+ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                                int32_t event_id, void *event_data)
+ {
+-    if (event_id == WIFI_EVENT_AP_STACONNECTED) {
++    if (event_id == WIFI_EVENT_STA_CONNECTED) {
++        DEBUG_PRINT_LOCAL("joined hub '%s'", HUB_SSID);
++        if (hubEvents) xEventGroupSetBits(hubEvents, HUB_CONNECTED_BIT);
++    } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
++        if (hubEvents) xEventGroupClearBits(hubEvents, HUB_CONNECTED_BIT);
++        // Keep retrying while joining, and forever once flying on the hub
++        if (hubJoining || hubMode) {
++            if (hubMode) DEBUG_PRINT_LOCAL("lost hub, reconnecting");
++            esp_wifi_connect();
++        }
++    } else if (event_id == WIFI_EVENT_AP_STACONNECTED) {
+         wifi_event_ap_staconnected_t *event = (wifi_event_ap_staconnected_t *) event_data;
+         DEBUG_PRINT_LOCAL("station" MACSTR "join, AID=%d", MAC2STR(event->mac), event->aid);
+ 
+@@ -249,6 +278,46 @@
+     }
+ }
+ 
++// Tries to join the hub with the fixed address 192.168.43.42.
++// Returns true on success (Wi-Fi left running in station mode).
++static bool hub_try_join(esp_netif_t *sta_netif)
++{
++    hubEvents = xEventGroupCreate();
++    esp_netif_dhcpc_stop(sta_netif);
++    esp_netif_ip_info_t ip_info = {
++        .ip.addr      = ipaddr_addr("192.168.43.42"),
++        .netmask.addr = ipaddr_addr("255.255.255.0"),
++        .gw.addr      = ipaddr_addr("192.168.43.1"),
++    };
++    esp_netif_set_ip_info(sta_netif, &ip_info);
++
++    wifi_config_t sta_config = { 0 };
++    strlcpy((char *)sta_config.sta.ssid, HUB_SSID, sizeof(sta_config.sta.ssid));
++    strlcpy((char *)sta_config.sta.password, HUB_PASSWORD, sizeof(sta_config.sta.password));
++    sta_config.sta.threshold.authmode = strlen(HUB_PASSWORD) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
++    sta_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
++
++    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
++    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_config));
++    ESP_ERROR_CHECK(esp_wifi_start());
++    // Power saving delays incoming packets by up to a beacon interval: off for low latency
++    esp_wifi_set_ps(WIFI_PS_NONE);
++    hubJoining = true;
++    esp_wifi_connect();
++    EventBits_t bits = xEventGroupWaitBits(hubEvents, HUB_CONNECTED_BIT, pdFALSE, pdTRUE,
++                                           pdMS_TO_TICKS(HUB_JOIN_TIMEOUT_MS));
++    hubJoining = false;
++    if (bits & HUB_CONNECTED_BIT) {
++        hubMode = true;
++        DEBUG_PRINT_LOCAL("on hub '%s' as 192.168.43.42", HUB_SSID);
++        return true;
++    }
++    DEBUG_PRINT_LOCAL("hub '%s' not found, starting own network", HUB_SSID);
++    esp_wifi_disconnect();
++    esp_wifi_stop();
++    return false;
++}
++
+ void wifiInit(void)
+ {
+     if (isInit) {
+@@ -265,6 +334,7 @@
+     ESP_ERROR_CHECK(esp_netif_init());
+     ESP_ERROR_CHECK(esp_event_loop_create_default());
+     ap_netif = esp_netif_create_default_wifi_ap();
++    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
+     uint8_t mac[6];
+ 
+     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+@@ -287,6 +357,8 @@
+         },
+     };
+ 
++    bool joined = hub_try_join(sta_netif);
++
+     memcpy(wifi_config.ap.ssid, WIFI_SSID, strlen(WIFI_SSID) + 1) ;
+     wifi_config.ap.ssid_len = strlen(WIFI_SSID);
+     memcpy(wifi_config.ap.password, WIFI_PWD, strlen(WIFI_PWD) + 1) ;
+@@ -295,10 +367,13 @@
+         wifi_config.ap.authmode = WIFI_AUTH_OPEN;
+     }
+ 
+-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+-    ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));
+-    ESP_ERROR_CHECK(esp_wifi_start());
+-    esp_wifi_set_channel(WIFI_CH, WIFI_SECOND_CHAN_NONE);
++    if (!joined) {
++        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
++        ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));
++        ESP_ERROR_CHECK(esp_wifi_start());
++        esp_wifi_set_channel(WIFI_CH, WIFI_SECOND_CHAN_NONE);
++    }
++    // On the hub, ESP-NOW runs on the hub's channel (controllers must use the same one)
+     espnow_config_t espnow_config = ESPNOW_INIT_CONFIG_DEFAULT();
+     espnow_init(&espnow_config);
+     esp_event_handler_register(ESP_EVENT_ESPNOW, ESP_EVENT_ANY_ID, app_espnow_event_handler, NULL);
+@@ -309,10 +384,12 @@
+         .netmask.addr = ipaddr_addr("255.255.255.0"),
+         .gw.addr      = ipaddr_addr("192.168.43.42"),
+     };
+-    ESP_ERROR_CHECK(esp_netif_dhcps_stop(ap_netif));
+-    ESP_ERROR_CHECK(esp_netif_set_ip_info(ap_netif, &ip_info));
+-    ESP_ERROR_CHECK(esp_netif_dhcps_start(ap_netif));
+-    DEBUG_PRINT_LOCAL("wifi_init_softap complete.SSID:%s password:%s", WIFI_SSID, WIFI_PWD);
++    if (!joined) {
++        ESP_ERROR_CHECK(esp_netif_dhcps_stop(ap_netif));
++        ESP_ERROR_CHECK(esp_netif_set_ip_info(ap_netif, &ip_info));
++        ESP_ERROR_CHECK(esp_netif_dhcps_start(ap_netif));
++        DEBUG_PRINT_LOCAL("wifi_init_softap complete.SSID:%s password:%s", WIFI_SSID, WIFI_PWD);
++    }
+ 
+     if (udp_server_create(NULL) == ESP_FAIL) {
+         DEBUG_PRINT_LOCAL("UDP server create socket failed");
