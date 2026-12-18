@@ -27,6 +27,36 @@ uint32_t connectStart = 0;
 bool everConnected = false;
 bool mdnsStarted = false;
 bool serverStarted = false;
+uint32_t blockHomeUntil = 0;  // test: pretend home Wi-Fi is unreachable until then
+uint32_t lastBegin = 0;       // last connection attempt to home Wi-Fi
+constexpr uint32_t RETRY_MS = 15000;
+
+// ---------- Wi-Fi event log (GET /api/wifi/log) ----------
+constexpr int LOG_LINES = 40;
+char logLines[LOG_LINES][72];
+uint32_t logTimes[LOG_LINES];
+int logHead = 0, logCount = 0;
+portMUX_TYPE logMux = portMUX_INITIALIZER_UNLOCKED;
+
+void netLog(const char *fmt, ...) {
+  char line[72];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  portENTER_CRITICAL(&logMux);
+  strlcpy(logLines[logHead], line, sizeof(line));
+  logTimes[logHead] = millis();
+  logHead = (logHead + 1) % LOG_LINES;
+  if (logCount < LOG_LINES) logCount++;
+  portEXIT_CRITICAL(&logMux);
+  Serial.println(line);
+}
+
+void beginHome() {
+  WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+  lastBegin = millis();
+}
 
 // The web server needs the network stack, which exists only after WiFi.mode()
 void startServer() {
@@ -152,7 +182,8 @@ void startStation() {
   WiFi.mode(hubEnabled() ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname(DEVICE_NAME);
   if (hubEnabled()) hubStartAp();
-  WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+  netLog("connecting to '%s'", savedSsid.c_str());
+  beginHome();
   // Super Mini boards have a weak antenna layout; full TX power often fails to connect
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
   WiFi.setAutoReconnect(true);
@@ -173,15 +204,56 @@ void startHubOnly() {
 
 // The hub asks to stop/restart the home Wi-Fi search (channel hopping)
 void pauseHome() {
+  netLog("home Wi-Fi search paused");
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
 }
 
+bool homeBlocked() { return blockHomeUntil && (int32_t)(blockHomeUntil - millis()) > 0; }
+
 void resumeHome() {
-  if (savedSsid.isEmpty()) return;
+  if (savedSsid.isEmpty() || homeBlocked()) return;
   WiFi.setAutoReconnect(true);
-  WiFi.begin(savedSsid.c_str(), savedPass.c_str());
-  connectStart = millis();
+  netLog("looking for '%s'", savedSsid.c_str());
+  beginHome();
+}
+
+// Home Wi-Fi unreachable for a while: run the hub so the web UI stays reachable
+void startFallback() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  netLog("home Wi-Fi unreachable: fallback hub on");
+  hubStartFallback();
+  if (!hubHomePaused()) resumeHome();  // keep looking for home Wi-Fi
+  Serial.printf("Web UI on the hub: join '%s', open http://%s/ (change Wi-Fi at /setup)\n",
+                hubSsid().c_str(), hubIp().c_str());
+}
+
+// POST /api/wifi/test-fallback?s=60: drop home Wi-Fi for s seconds to try the fallback
+void handleTestFallback() {
+  if (!webuiCheckAuth()) return;
+  int s = constrain((server.hasArg("s") ? server.arg("s").toInt() : 60), 30, 600);
+  server.send(200, "application/json", "{\"ok\":true,\"seconds\":" + String(s) + "}");
+  delay(200);
+  blockHomeUntil = millis() + s * 1000UL;
+  if (!blockHomeUntil) blockHomeUntil = 1;
+  netLog("test: ignoring home Wi-Fi for %d s", s);
+  pauseHome();
+}
+
+void handleLog() {
+  if (!webuiCheckAuth()) return;
+  String j = "{\"now\":" + String(millis()) + ",\"lines\":[";
+  portENTER_CRITICAL(&logMux);
+  int n = logCount, start = (logHead - logCount + LOG_LINES) % LOG_LINES;
+  portEXIT_CRITICAL(&logMux);
+  for (int i = 0; i < n; i++) {
+    int k = (start + i) % LOG_LINES;
+    if (i) j += ',';
+    j += "[" + String(logTimes[k]) + ",\"" + jsonEscape(logLines[k]) + "\"]";
+  }
+  j += "]}";
+  server.send(200, "application/json", j);
 }
 
 void handleSetupRoute() {
@@ -204,9 +276,9 @@ void startAccessPoint() {
 
 void onConnected() {
   state = NetState::Connected;
+  if (hubFallback()) hubStopFallback();
   everConnected = true;
-  Serial.printf("Connected: IP %s, signal %d dBm\n", WiFi.localIP().toString().c_str(),
-                WiFi.RSSI());
+  netLog("connected: %s, %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
   if (!mdnsStarted && MDNS.begin(DEVICE_NAME)) {
     MDNS.addService("http", "tcp", 80);
     mdnsStarted = true;
@@ -233,6 +305,22 @@ void netBegin() {
   server.on("/save", HTTP_POST, handleSave);
   server.on("/api/wifi/forget", HTTP_POST, handleForget);
   server.on("/setup", HTTP_GET, handleSetupRoute);
+  server.on("/api/wifi/test-fallback", HTTP_POST, handleTestFallback);
+  server.on("/api/wifi/log", HTTP_GET, handleLog);
+  WiFi.onEvent([](arduino_event_id_t e, arduino_event_info_t info) {
+    if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      uint8_t r = info.wifi_sta_disconnected.reason;
+      netLog("disconnected: reason %u %s", r, WiFi.disconnectReasonName((wifi_err_reason_t)r));
+    } else if (e == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+      netLog("associated, ch %u", info.wifi_sta_connected.channel);
+    } else if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+      netLog("got IP %s", IPAddress(info.got_ip.ip_info.ip.addr).toString().c_str());
+    } else if (e == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
+      netLog("hub: device joined");
+    } else if (e == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) {
+      netLog("hub: device left");
+    }
+  });
   hubBegin(server);
   hubSetHomeCallbacks(pauseHome, resumeHome);
   webuiBegin(server);
@@ -261,19 +349,34 @@ void netUpdate() {
   if (state == NetState::AccessPoint) dns.processNextRequest();
   hubUpdate();
 
-  bool up = WiFi.status() == WL_CONNECTED;
+  // End of a fallback test: look for home Wi-Fi again
+  if (blockHomeUntil && !homeBlocked()) {
+    blockHomeUntil = 0;
+    netLog("test: home Wi-Fi allowed again");
+    if (!hubHomePaused()) resumeHome();
+  }
+
+  bool up = WiFi.status() == WL_CONNECTED && !homeBlocked();
   if (state == NetState::Connecting) {
     if (up) {
       onConnected();
-    } else if (!everConnected && !hubEnabled() && millis() - connectStart > WIFI_CONNECT_TIMEOUT_MS) {
-      // (with the hub on, keep retrying in the background; the hub's web UI stays reachable)
-      // First connection failed: open the hotspot so the Wi-Fi can be fixed
-      Serial.println("Could not connect to saved Wi-Fi");
-      startAccessPoint();
+    } else if (!homeBlocked() && !hubHomePaused() && !savedSsid.isEmpty() &&
+               millis() - lastBegin > RETRY_MS) {
+      // The Arduino core retries only for some failure reasons: retry ourselves
+      netLog("retrying '%s' (status %d)", savedSsid.c_str(), (int)WiFi.status());
+      WiFi.disconnect(false, false);
+      beginHome();
+    }
+    if (state == NetState::Connecting && !up && !hubActive() &&
+        millis() - connectStart > WIFI_CONNECT_TIMEOUT_MS) {
+      // Home Wi-Fi unreachable (at boot or after losing it): start the hub so
+      // the web UI stays reachable, and keep retrying home Wi-Fi
+      Serial.println("Home Wi-Fi unreachable");
+      startFallback();
     }
   } else if (state == NetState::Connected && !up) {
     // Dropped after working (router reboot etc.): keep retrying, don't open the hotspot
-    Serial.println("Wi-Fi lost, reconnecting...");
+    netLog("home Wi-Fi lost, reconnecting");
     state = NetState::Connecting;
     connectStart = millis();
   }
@@ -284,7 +387,7 @@ NetState netState() { return state; }
 String netIp() {
   if (state == NetState::AccessPoint) return WiFi.softAPIP().toString();
   if (state == NetState::Connected) return WiFi.localIP().toString();
-  if (hubEnabled()) return hubIp();
+  if (hubActive()) return hubIp();
   return "";
 }
 

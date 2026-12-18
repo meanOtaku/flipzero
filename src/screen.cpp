@@ -174,9 +174,9 @@ void screenUpdate() {
     return;
   }
   // Hub on and home Wi-Fi not connected: show how to join the hub
-  if (hubEnabled() && netState() != NetState::Connected) {
+  if (hubActive() && netState() != NetState::Connected) {
     int n = hubClientCount();
-    header("HUB");
+    header(hubFallback() ? "NO WIFI: HUB" : "HUB");
     smallLine(25, hubSsid());
     smallLine(37, hubPassword().length() ? "pass: " + hubPassword() : String("open network"));
     smallLine(49, hubIp() + (hubHasDrone() ? "  drone" : ""));
@@ -203,7 +203,7 @@ void screenUpdate() {
       header(sig);
       smallLine(26, netSsid());
       bigLine(46, netIp());
-      if (hubEnabled())
+      if (hubActive())
         smallLine(62, "HUB " + String(hubClientCount()) + " dev" + (hubHasDrone() ? " +drone" : "") + " .43.1");
       else
         smallLine(62, bleScanning() ? "BLE scan: " + String(bleDeviceCount()) + " devices"

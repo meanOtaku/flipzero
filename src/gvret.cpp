@@ -293,15 +293,23 @@ void gvretTask(void *) {
     }
 
     // Discovery beacon: SavvyCAN lists devices that broadcast this
-    if (millis() - lastBeacon > 1000 && WiFi.status() == WL_CONNECTED) {
+    // (home Wi-Fi subnet, and the hub's 192.168.43.x when it runs)
+    if (millis() - lastBeacon > 1000) {
       lastBeacon = millis();
       static const uint8_t beacon[4] = {0x1C, 0xEF, 0xAC, 0xED};
-      IPAddress bc = WiFi.localIP();
-      IPAddress mask = WiFi.subnetMask();
-      for (int i = 0; i < 4; i++) bc[i] = bc[i] | ~mask[i];
-      udp.beginPacket(bc, DISCOVERY_PORT);
-      udp.write(beacon, 4);
-      udp.endPacket();
+      if (WiFi.status() == WL_CONNECTED) {
+        IPAddress bc = WiFi.localIP();
+        IPAddress mask = WiFi.subnetMask();
+        for (int i = 0; i < 4; i++) bc[i] = bc[i] | ~mask[i];
+        udp.beginPacket(bc, DISCOVERY_PORT);
+        udp.write(beacon, 4);
+        udp.endPacket();
+      }
+      if (WiFi.getMode() & WIFI_MODE_AP) {
+        udp.beginPacket(IPAddress(192, 168, 43, 255), DISCOVERY_PORT);
+        udp.write(beacon, 4);
+        udp.endPacket();
+      }
     }
     vTaskDelay(busy ? 1 : pdMS_TO_TICKS(5));
   }

@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 // Shown in the web UI; bump when you release a build
-constexpr const char *FW_VERSION = "0.9.0";
+constexpr const char *FW_VERSION = "0.10.0";
 
 // Web UI login. Leave the password empty for no login (anyone on your
 // network can then upload files and firmware). User name is "admin".

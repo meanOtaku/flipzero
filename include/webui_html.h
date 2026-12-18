@@ -103,6 +103,7 @@ input[type=file]{display:none}
   <div class="muted" id="s-chip">–</div>
   <div class="row" style="margin-top:12px">
    <button class="ghost" id="b-restart">Restart</button>
+   <a class="ghost" href="/setup" style="text-decoration:none;padding:8px 14px;border:1px solid var(--line);border-radius:8px;color:inherit">Change Wi-Fi</a>
    <button class="danger" id="b-forget">Forget Wi-Fi</button>
   </div>
   <div class="msg" id="m-home"></div>
@@ -282,7 +283,7 @@ async function loadHub(){
     const h=await api('/api/hub');
     const ch=$('h-ch');if(!ch.options.length)for(let i=1;i<=13;i++){const o=document.createElement('option');o.value=i;o.textContent=i;ch.append(o)}
     if(!hLoaded){$('h-on').checked=h.on;$('h-ssid').value=h.ssid;$('h-pass').value=h.pass;ch.value=h.ch_setting;hLoaded=true}
-    $('h-state').textContent=h.up?'Hub on · '+h.ssid:'Hub off';$('h-state').className=h.up?'pill ok':'pill';
+    $('h-state').textContent=h.up?(h.fallback?'Fallback hub · '+h.ssid:'Hub on · '+h.ssid):'Hub off';$('h-state').className=h.up?'pill ok':'pill';
     $('h-info').textContent=h.up?h.clients.length+' of '+h.max+' devices · channel '+h.ch+(h.drone?' · drone answering at '+h.drone_ip:' · no drone at '+h.drone_ip)+(h.home_paused?' · home Wi-Fi search paused while devices are connected':''):'';
     const tb=$('h-list');
     if(!h.clients.length){tb.innerHTML='<tr><td colspan="5" class="muted">No devices connected</td></tr>';return}

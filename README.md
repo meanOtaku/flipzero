@@ -129,8 +129,32 @@ You can also upload `.pio/build/esp32c3/firmware.bin` on the web UI's
 3. flipzero restarts, joins your Wi-Fi and shows its IP on the display. Open
    that IP or **http://flipzero.local** in a browser.
 
-If the saved Wi-Fi can't be reached at boot, the setup hotspot comes back.
-To change networks later, use **Forget Wi-Fi** on the Home tab.
+To change networks later, use **Change Wi-Fi** (or **Forget Wi-Fi**) on the
+Home tab.
+
+### Away from your Wi-Fi
+
+If the saved Wi-Fi can't be reached for 20 s, at boot or after losing it,
+flipzero starts its **hub network as a fallback**, even if the hub is switched
+off:
+
+- Join **`flipzero-hub`** (password `flipzero`, or your hub settings). The full
+  web UI is at **http://192.168.43.1**, and SavvyCAN finds flipzero there too.
+- The display shows `NO WIFI: HUB` with the network name and password.
+- flipzero keeps looking for your Wi-Fi in the background. When it's back, the
+  fallback hub turns off and everything is reachable at the usual address
+  again. While any device is on the hub, the search pauses, so devices aren't
+  dropped by channel changes.
+- To join a different network (e.g. a phone hotspot), open
+  **http://192.168.43.1/setup**.
+- If home Wi-Fi rejects a connection attempt, flipzero retries every 15 s.
+  `/api/wifi/log` shows each attempt and the reason it failed.
+
+CAN sniffing, recording, the OLED view and saved transmit/generator setups keep
+running with or without any network.
+
+The `flipzero-XXXX` setup hotspot is only used when no Wi-Fi has been saved
+yet and the hub is off.
 
 Optional: set a web UI password in `include/config.h` (`WEB_PASSWORD`; user
 `admin`). It is empty by default, so anyone on your network can use the UI.
@@ -266,6 +290,9 @@ in the query string unless noted.
 | POST | `/api/ota?size=` | firmware update (multipart `firmware`) |
 | POST | `/api/wifi/scan`, GET `/api/wifi/networks` | Wi-Fi scan |
 | POST | `/api/wifi/forget` | forget Wi-Fi, back to setup hotspot |
+| GET | `/setup` | page to choose a different Wi-Fi |
+| POST | `/api/wifi/test-fallback?s=60` | ignore home Wi-Fi for s seconds (30–600) to try the fallback hub |
+| GET | `/api/wifi/log` | recent Wi-Fi events (connects, disconnect reasons, fallback) |
 | POST | `/api/ble/start`, `/api/ble/stop`, `/api/ble/track?addr=` | BLE scanner and finder |
 | GET | `/api/ble/devices` | BLE devices |
 | GET | `/api/can/status` | state, bitrate, fps, load, TX, replay, SavvyCAN |
@@ -308,6 +335,7 @@ partitions.csv        2 × 1.5 MB app slots (OTA) + 896 KB LittleFS
 |---|---|
 | No serial port | hold BOOT while plugging in |
 | Board stays in download mode after flashing | use `pio run -t upload` (the post-upload script resets it) or press RESET |
+| Can't find flipzero away from home | join `flipzero-hub` and open http://192.168.43.1 (it starts 20 s after Wi-Fi is lost) |
 | Can't open the web UI from a Mac | a VPN may be capturing LAN traffic: enable "allow LAN access" (Tailscale) |
 | Wi-Fi won't connect | the Super Mini's antenna is weak, so TX power is limited to 8.5 dBm on purpose; move closer |
 | "No transceiver" with it wired | check 3V3/GND and CRX → GPIO7; CRX must idle high |

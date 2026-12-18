@@ -24,6 +24,7 @@ bool enabled = false;
 String ssid, pass;
 int channel = 6;
 bool apUp = false;
+bool fallback = false;
 
 // Clients (refreshed every 2 s from loop context)
 struct Client {
@@ -122,7 +123,7 @@ void sendError(int code, const String &msg) {
 void handleStatus() {
   if (!webuiCheckAuth()) return;
   String j = "{\"on\":" + String(enabled ? "true" : "false");
-  j += ",\"up\":" + String(apUp ? "true" : "false");
+  j += ",\"up\":" + String(apUp ? "true" : "false") + ",\"fallback\":" + String(fallback ? "true" : "false");
   j += ",\"ssid\":\"" + jsonEscape(ssid) + "\",\"pass\":\"" + jsonEscape(pass) + "\"";
   j += ",\"ch_setting\":" + String(channel);
   uint8_t pri = 0;
@@ -232,9 +233,10 @@ void hubBegin(WebServer &server) {
 }
 
 bool hubEnabled() { return enabled; }
+bool hubActive() { return apUp; }
+bool hubFallback() { return fallback; }
 
-void hubStartAp() {
-  if (!enabled) return;
+void startAp() {
   if (!WiFi.softAP(ssid.c_str(), pass.length() ? pass.c_str() : nullptr, channel, 0, HUB_MAX_CLIENTS)) {
     Serial.println("Hub: could not start the network");
     return;
@@ -253,6 +255,27 @@ void hubStartAp() {
   apUp = true;
   Serial.printf("Hub: '%s' on channel %d, flipzero at %s, drone expected at 192.168.43.%d\n", ssid.c_str(),
                 channel, HUB_IP.toString().c_str(), HUB_DRONE_IP_LAST);
+}
+
+void hubStartAp() {
+  if (enabled) startAp();
+}
+
+void hubStartFallback() {
+  if (apUp) return;
+  fallback = true;
+  Serial.println("Hub: home Wi-Fi unreachable, starting hub as fallback");
+  startAp();
+}
+
+void hubStopFallback() {
+  if (!fallback) return;
+  WiFi.softAPdisconnect(true);
+  apUp = false;
+  fallback = false;
+  clientCount = 0;
+  homePaused = false;
+  Serial.println("Hub: home Wi-Fi is back, fallback hub stopped");
 }
 
 void hubSetHomeCallbacks(void (*pause)(), void (*resume)()) {

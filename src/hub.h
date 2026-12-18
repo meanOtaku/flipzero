@@ -23,8 +23,14 @@
 constexpr uint8_t HUB_DRONE_IP_LAST = 42;
 
 void hubBegin(WebServer &server);  // registers routes, loads settings
-bool hubEnabled();
-void hubStartAp();                 // after WiFi.mode(WIFI_AP_STA)
+bool hubEnabled();                 // the "hub on" setting
+bool hubActive();                  // hub network running (on, or as fallback)
+bool hubFallback();                // running only because home Wi-Fi is unreachable
+void hubStartAp();                 // after WiFi.mode(WIFI_AP_STA); only if enabled
+// Fallback: home Wi-Fi unreachable, start the hub even if it's switched off so
+// the web UI stays reachable at 192.168.43.1. Stopped when home Wi-Fi is back.
+void hubStartFallback();
+void hubStopFallback();
 void hubUpdate();                  // from loop()
 int hubClientCount();
 bool hubHasDrone();                // something answers at 192.168.43.42
