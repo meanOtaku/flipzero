@@ -5,7 +5,7 @@
 
 namespace {
 
-constexpr int CH_R = 0, CH_G = 1, CH_B = 2;
+constexpr int CH_R = PIN_LED_R, CH_G = PIN_LED_G, CH_B = PIN_LED_B;  // core 3.x: ledcWrite takes the pin
 constexpr int PWM_FREQ = 5000;
 constexpr int PWM_BITS = 8;
 
@@ -29,9 +29,9 @@ void setRgb(uint8_t r, uint8_t g, uint8_t b) {
 void ledBegin() {
   const int pins[] = {PIN_LED_R, PIN_LED_G, PIN_LED_B};
   for (int ch = 0; ch < 3; ch++) {
-    ledcSetup(ch, PWM_FREQ, PWM_BITS);
-    ledcWrite(ch, LED_COMMON_ANODE ? 255 : 0);  // off before attaching
-    ledcAttachPin(pins[ch], ch);
+    // Core 3.x: channels are picked per pin; we pin them to 0-2 explicitly
+    ledcAttachChannel(pins[ch], PWM_FREQ, PWM_BITS, ch);
+    ledcWrite(pins[ch], LED_COMMON_ANODE ? 255 : 0);  // off
   }
 }
 

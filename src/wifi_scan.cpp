@@ -6,7 +6,7 @@
 
 namespace {
 
-struct Network {
+struct ScanNet {
   String ssid;
   String bssid;
   int32_t rssi;
@@ -15,7 +15,7 @@ struct Network {
 };
 
 WebServer *srv = nullptr;
-std::vector<Network> networks;
+std::vector<ScanNet> networks;
 bool scanning = false;
 bool haveResult = false;
 uint32_t resultAt = 0;
@@ -60,7 +60,7 @@ void handleNetworks() {
   j += ",\"age\":" + String(haveResult ? millis() - resultAt : 0);
   j += ",\"networks\":[";
   for (size_t i = 0; i < networks.size(); i++) {
-    const Network &n = networks[i];
+    const ScanNet &n = networks[i];
     if (i) j += ",";
     j += "{\"ssid\":\"" + jsonEscape(n.ssid) + "\",\"bssid\":\"" + n.bssid + "\",\"rssi\":" +
          String(n.rssi) + ",\"ch\":" + String(n.channel) + ",\"auth\":\"" + authName(n.auth) + "\"}";
@@ -103,7 +103,7 @@ void wifiScanUpdate() {
   }
   WiFi.scanDelete();
   std::sort(networks.begin(), networks.end(),
-            [](const Network &a, const Network &b) { return a.rssi > b.rssi; });
+            [](const ScanNet &a, const ScanNet &b) { return a.rssi > b.rssi; });
   haveResult = true;
   resultAt = millis();
   Serial.printf("Wi-Fi scan: %d networks\n", n);

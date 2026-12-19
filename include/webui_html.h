@@ -225,9 +225,10 @@ input[type=file]{display:none}
    name <input id="h-ssid" maxlength="32" style="width:150px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px">
    password <input id="h-pass" maxlength="63" style="width:130px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px">
    channel <select id="h-ch"></select>
+   <label class="muted"><input type="checkbox" id="h-share"> share internet</label>
    <button class="ghost" id="h-save">Save and restart</button>
   </div>
-  <div class="muted" style="margin-top:8px">flipzero is at <span class="mono">192.168.43.1</span>; the drone keeps <span class="mono">192.168.43.42</span>, so LiteWing apps and cflib (<span class="mono">udp://192.168.43.42</span>) work unchanged. Devices get <span class="mono">.100–.110</span> and keep their mobile data / other network for the internet. With home Wi-Fi connected the hub uses its channel instead of the one set here.</div>
+  <div class="muted" style="margin-top:8px">flipzero is at <span class="mono">192.168.43.1</span>; the drone keeps <span class="mono">192.168.43.42</span>, so LiteWing apps and cflib (<span class="mono">udp://192.168.43.42</span>) work unchanged. Devices get <span class="mono">.100–.110</span>. With <b>share internet</b> on they reach the internet through the Wi-Fi flipzero is connected to (a few Mbps); turn it off to keep phones on mobile data instead. With home Wi-Fi connected the hub uses its channel instead of the one set here.</div>
   <table style="margin-top:10px"><thead><tr><th>Device</th><th>IP</th><th>MAC</th><th>Signal</th><th>Latency from flipzero</th></tr></thead><tbody id="h-list"></tbody></table>
   <div class="msg" id="m-hub"></div>
  </div>
@@ -282,9 +283,9 @@ async function loadHub(){
   try{
     const h=await api('/api/hub');
     const ch=$('h-ch');if(!ch.options.length)for(let i=1;i<=13;i++){const o=document.createElement('option');o.value=i;o.textContent=i;ch.append(o)}
-    if(!hLoaded){$('h-on').checked=h.on;$('h-ssid').value=h.ssid;$('h-pass').value=h.pass;ch.value=h.ch_setting;hLoaded=true}
+    if(!hLoaded){$('h-on').checked=h.on;$('h-ssid').value=h.ssid;$('h-pass').value=h.pass;ch.value=h.ch_setting;$('h-share').checked=h.share;hLoaded=true}
     $('h-state').textContent=h.up?(h.fallback?'Fallback hub · '+h.ssid:'Hub on · '+h.ssid):'Hub off';$('h-state').className=h.up?'pill ok':'pill';
-    $('h-info').textContent=h.up?h.clients.length+' of '+h.max+' devices · channel '+h.ch+(h.drone?' · drone answering at '+h.drone_ip:' · no drone at '+h.drone_ip)+(h.home_paused?' · home Wi-Fi search paused while devices are connected':''):'';
+    $('h-info').textContent=h.up?h.clients.length+' of '+h.max+' devices · channel '+h.ch+(h.drone?' · drone answering at '+h.drone_ip:' · no drone at '+h.drone_ip)+(h.share_paused?' · internet sharing paused while the BLE scanner runs':h.napt?(h.internet?' · sharing internet':' · sharing on, no upstream Wi-Fi'):' · local only')+(h.home_paused?' · home Wi-Fi search paused while devices are connected':''):'';
     const tb=$('h-list');
     if(!h.clients.length){tb.innerHTML='<tr><td colspan="5" class="muted">No devices connected</td></tr>';return}
     // keep latency cells between refreshes
@@ -308,7 +309,7 @@ async function hubPing(ip,cell){
 }
 $('h-save').onclick=async()=>{
   if(!confirm('Save hub settings and restart flipzero?'))return;
-  try{await api('/api/hub/config?on='+($('h-on').checked?1:0)+'&ssid='+encodeURIComponent($('h-ssid').value)+'&pass='+encodeURIComponent($('h-pass').value)+'&ch='+$('h-ch').value,{method:'POST'});
+  try{await api('/api/hub/config?on='+($('h-on').checked?1:0)+'&ssid='+encodeURIComponent($('h-ssid').value)+'&pass='+encodeURIComponent($('h-pass').value)+'&ch='+$('h-ch').value+'&share='+($('h-share').checked?1:0),{method:'POST'});
     msg('m-hub','Saved. flipzero is restarting…','ok');hLoaded=false}
   catch(e){msg('m-hub',e.message,'bad')}
 };

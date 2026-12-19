@@ -12,6 +12,7 @@ void netBegin();
 void netUpdate();  // call often from loop()
 
 NetState netState();
+bool netLinkOk();  // connected, and the router answers
 String netIp();          // current IP (station or hotspot)
 String netSsid();        // saved network, or hotspot name in AP mode
 int netRssi();           // signal strength in dBm when connected

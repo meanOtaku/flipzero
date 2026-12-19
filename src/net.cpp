@@ -1,5 +1,7 @@
 #include "net.h"
 #include <WiFi.h>
+#include "ping/ping_sock.h"
+#include "dongle.h"  // no reconnects while flying: they hop channels
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
@@ -59,6 +61,80 @@ void beginHome() {
 }
 
 // The web server needs the network stack, which exists only after WiFi.mode()
+// ---------- link check ----------
+// Wi-Fi can report "connected" while nothing gets through. Ping the router;
+// if it goes silent, reconnect. Some routers never answer pings, so act only
+// on networks whose router has answered before (remembered in prefs).
+constexpr uint32_t LINK_CHECK_MS = 5000;
+constexpr int LINK_FAILS = 4;
+volatile int pingResult = -1;    // -1 waiting, 0 no answer, 1 answered
+volatile bool pingBusy = false;
+volatile bool testDead = false;  // test: treat the router as silent until reconnected
+bool linkOk = true;
+bool gwAnswers = false;
+int linkFails = 0;
+uint32_t lastLinkCheck = 0, lastReconnect = 0;
+uint32_t reconnectGap = 0;       // grows, so a dead router doesn't disturb the hub
+
+void startLinkPing() {
+  esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+  cfg.target_addr.type = IPADDR_TYPE_V4;
+  cfg.target_addr.u_addr.ip4.addr = (uint32_t)WiFi.gatewayIP();
+  cfg.count = 1;
+  cfg.timeout_ms = 2000;
+  esp_ping_callbacks_t cb = {};
+  cb.on_ping_end = [](esp_ping_handle_t h, void *) {
+    uint32_t got = 0;
+    esp_ping_get_profile(h, ESP_PING_PROF_REPLY, &got, sizeof(got));
+    esp_ping_delete_session(h);
+    pingResult = got && !testDead ? 1 : 0;
+    pingBusy = false;
+  };
+  esp_ping_handle_t h;
+  if (esp_ping_new_session(&cfg, &cb, &h) != ESP_OK) return;  // low memory: try later
+  pingResult = -1;
+  pingBusy = true;
+  esp_ping_start(h);
+}
+
+void linkReset() {  // on every new connection
+  linkFails = 0;
+  linkOk = true;
+  testDead = false;
+  pingResult = -1;
+  lastLinkCheck = millis();
+  gwAnswers = prefs.isKey("gwping") && prefs.getString("gwping", "") == savedSsid;
+}
+
+// true when the link is dead and it's time to reconnect
+bool linkDead() {
+  if (pingBusy) return false;
+  if (pingResult == 1) {
+    if (!gwAnswers) {
+      gwAnswers = true;
+      prefs.putString("gwping", savedSsid);
+    }
+    if (!linkOk) netLog("router answers again");
+    linkOk = true;
+    linkFails = 0;
+    reconnectGap = 0;
+  } else if (pingResult == 0 && gwAnswers && ++linkFails == LINK_FAILS) {
+    linkOk = false;
+    netLog("connected, but the router is silent");
+  }
+  pingResult = -1;
+  if (!linkOk && millis() - lastReconnect >= reconnectGap) {
+    lastReconnect = millis();
+    reconnectGap = reconnectGap ? min<uint32_t>(reconnectGap * 2, 300000) : 30000;
+    return true;
+  }
+  if (millis() - lastLinkCheck >= LINK_CHECK_MS) {
+    lastLinkCheck = millis();
+    startLinkPing();
+  }
+  return false;
+}
+
 void startServer() {
   if (serverStarted) return;
   server.begin();
@@ -276,7 +352,9 @@ void startAccessPoint() {
 
 void onConnected() {
   state = NetState::Connected;
+  linkReset();
   if (hubFallback()) hubStopFallback();
+  hubSetUpstreamDns((uint32_t)WiFi.dnsIP(0));
   everConnected = true;
   netLog("connected: %s, %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
   if (!mdnsStarted && MDNS.begin(DEVICE_NAME)) {
@@ -294,6 +372,9 @@ void netBegin() {
   snprintf(suffix, sizeof(suffix), "%02X%02X", (unsigned)((mac >> 32) & 0xFF),
            (unsigned)((mac >> 40) & 0xFF));
   apSsid = String(AP_SSID_PREFIX) + suffix;
+  // Take Wi-Fi buffer counts from include/mem_config.h instead of Arduino's
+  // larger built-in ones (must be set before the first WiFi.mode())
+  WiFi.useStaticBuffers(true);
 
   prefs.begin("wifi", false);
   if (prefs.isKey("ssid")) {
@@ -307,6 +388,12 @@ void netBegin() {
   server.on("/setup", HTTP_GET, handleSetupRoute);
   server.on("/api/wifi/test-fallback", HTTP_POST, handleTestFallback);
   server.on("/api/wifi/log", HTTP_GET, handleLog);
+  server.on("/api/wifi/test-dead", HTTP_POST, []() {
+    if (!webuiCheckAuth()) return;
+    testDead = true;
+    netLog("test: treating the router as silent");
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
   WiFi.onEvent([](arduino_event_id_t e, arduino_event_info_t info) {
     if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
       uint8_t r = info.wifi_sta_disconnected.reason;
@@ -374,6 +461,12 @@ void netUpdate() {
       Serial.println("Home Wi-Fi unreachable");
       startFallback();
     }
+  } else if (state == NetState::Connected && up && !dongleActive() && linkDead()) {
+    netLog("reconnecting to '%s'", savedSsid.c_str());
+    WiFi.disconnect(false, false);
+    beginHome();
+    state = NetState::Connecting;
+    connectStart = millis();
   } else if (state == NetState::Connected && !up) {
     // Dropped after working (router reboot etc.): keep retrying, don't open the hotspot
     netLog("home Wi-Fi lost, reconnecting");
@@ -383,6 +476,8 @@ void netUpdate() {
 }
 
 NetState netState() { return state; }
+
+bool netLinkOk() { return state == NetState::Connected && linkOk; }
 
 String netIp() {
   if (state == NetState::AccessPoint) return WiFi.softAPIP().toString();

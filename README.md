@@ -57,7 +57,9 @@ address and live status, and an RGB LED shows the state at a glance.
 - flipzero runs its own Wi-Fi network, `flipzero-hub`, on `192.168.43.x`.
   The drone keeps its usual `192.168.43.42`, so the LiteWing app and cflib
   scripts work unchanged.
-- Devices keep their mobile data or another network for the internet.
+- **Internet sharing:** devices on the hub get internet through the Wi-Fi
+  flipzero is connected to (home, café or a phone hotspot), a few Mbps. It can
+  be switched off to keep the hub local-only.
 - The web UI lists every connected device and can measure the latency to each.
 - A drone firmware patch (in `litewing-hub-patch/`) makes LiteWing join the hub.
 
@@ -66,7 +68,7 @@ address and live status, and an RGB LED shows the state at a glance.
 - BLE scanner that recognises device types (Apple / Find My, company IDs,
   services), plus a BLE "finder" that tracks one device: the LED blinks faster
   as you get closer.
-- File manager (upload, download, delete) on the 896 KB internal storage.
+- File manager (upload, download, delete) on the 384 KB internal storage.
 - Firmware updates over Wi-Fi from the browser or a script.
 
 ## Hardware
@@ -99,7 +101,10 @@ Pins can be changed in `include/pins.h`.
 
 ## Build and flash
 
-Install [PlatformIO](https://platformio.org/) (VS Code extension or CLI).
+Install [PlatformIO](https://platformio.org/) **6.2 or newer** (VS Code
+extension or CLI; `brew upgrade platformio` on a Mac). flipzero uses the
+[pioarduino](https://github.com/pioarduino/platform-espressif32) platform
+(Arduino core 3.x), which PlatformIO downloads on the first build.
 
 ```bash
 pio run -t upload        # first time, over USB
@@ -119,6 +124,12 @@ scripts/ota.sh 192.168.1.15     # or by IP
 
 You can also upload `.pio/build/esp32c3/firmware.bin` on the web UI's
 **Update** tab. Files on the device survive updates.
+
+> **Upgrading from v0.10 or older:** v0.11 changed the flash layout (bigger
+> app slots for Arduino core 3.x). Flash it **once over USB**; an update over
+> Wi-Fi can't change the layout. The internal storage is formatted on that
+> first boot, so download your DBC files and logs first. Saved Wi-Fi and
+> settings are kept.
 
 ## First start
 
@@ -256,13 +267,30 @@ local traffic, enable its "allow LAN access" option.
    channel, then **Save and restart**. Defaults: `flipzero-hub`, password
    `flipzero`, channel 6.
 2. Join the hub from your laptop, phone or gesture controller. They get
-   `192.168.43.100–110`; flipzero is at `192.168.43.1`. Devices keep their
-   mobile data or other network for the internet.
+   `192.168.43.100–110`; flipzero is at `192.168.43.1`. With **share internet**
+   ticked (the default) they also get internet through the Wi-Fi flipzero is
+   connected to.
 3. Flash the drone with the patch in [`litewing-hub-patch/`](litewing-hub-patch/README.md).
    At power-up it joins the hub as `192.168.43.42`. Without the hub it creates
    its own network as before.
 4. The Wi-Fi tab lists every device, marks the drone, and **Ping** measures
    latency from flipzero.
+
+Internet sharing:
+- flipzero forwards traffic from hub devices to its own Wi-Fi connection (NAT)
+  and hands them that network's DNS server. Expect a few Mbps: fine for
+  browsing, messaging and updates, not for video.
+- To go online somewhere new, open **http://192.168.43.1/setup** from a device
+  on the hub and pick the café Wi-Fi or your phone's hotspot. Captive-portal
+  logins (café "accept terms" pages) have to be done from a device on the hub.
+- With no upstream Wi-Fi, devices are told there's a gateway that leads
+  nowhere. Phones usually notice and keep using mobile data; if yours doesn't,
+  untick **share internet** to make the hub local-only.
+- **Known issue:** sharing sometimes stalls, mostly right after a restart, and
+  firmware updates over the hub can time out. Cause not found yet. The USB
+  dongle below doesn't depend on it.
+- While the **BLE scanner** runs, sharing pauses (Bluetooth needs that
+  memory) and resumes when the scanner stops. The hub itself keeps working.
 
 Notes:
 - flipzero stays on your home Wi-Fi while the hub runs. The hub then has to use
@@ -273,6 +301,44 @@ Notes:
 - Up to 8 devices.
 - Range is limited by the Super Mini's small antenna: keep flipzero close.
 - ESP-NOW controllers must use the hub's channel.
+
+### USB drone dongle (cflib)
+
+Plug flipzero into the computer and fly the LiteWing from Python through USB.
+The computer stays on its normal Wi-Fi; flipzero talks to the drone over the
+hub, so the hub must be on and the drone must have joined it.
+
+```
+Python + cflib  <- USB ->  flipzero  <- hub Wi-Fi ->  drone (192.168.43.42:2390)
+```
+
+1. `pip install cflib pyserial`, and copy `dongle/flipzero_link.py` next to your
+   script.
+2. Check the link (sends no flight commands): `python flipzero_link.py`
+3. In your script, register the link and change the URI:
+
+```python
+import cflib.crtp
+import flipzero_link
+
+cflib.crtp.init_drivers()
+flipzero_link.register()
+uri = "flipzero://"        # was "udp://192.168.43.42:2390"
+```
+
+- flipzero adds and checks the checksum byte LiteWing expects. Current cflib
+  versions leave it out on `udp://` links.
+- One program at a time can use the port. Starting, stopping or killing it
+  doesn't restart flipzero. **Serial monitors and flashing tools can**, so don't
+  open one while flying.
+- flipzero is powered by this cable: unplugging it cuts the drone's link.
+- While a program is connected, flipzero doesn't reconnect a silent home Wi-Fi,
+  because that would disturb the drone's link.
+- Measured with a LiteWing close by: 18-22 ms typical round trip, 73 ms worst;
+  0-11% of 50 Hz telemetry samples lost, less with home Wi-Fi disconnected.
+  Not flight-tested yet.
+- **Test with the propellers off first**, including what the drone does when the
+  program stops or the cable is pulled.
 
 ## HTTP API
 
@@ -292,6 +358,8 @@ in the query string unless noted.
 | POST | `/api/wifi/forget` | forget Wi-Fi, back to setup hotspot |
 | GET | `/setup` | page to choose a different Wi-Fi |
 | POST | `/api/wifi/test-fallback?s=60` | ignore home Wi-Fi for s seconds (30–600) to try the fallback hub |
+| GET | `/api/crash` | last crash stored in flash (code addresses for `addr2line`) |
+| POST | `/api/wifi/test-dead` | pretend the router went silent, to test the automatic reconnect |
 | GET | `/api/wifi/log` | recent Wi-Fi events (connects, disconnect reasons, fallback) |
 | POST | `/api/ble/start`, `/api/ble/stop`, `/api/ble/track?addr=` | BLE scanner and finder |
 | GET | `/api/ble/devices` | BLE devices |
@@ -312,7 +380,7 @@ in the query string unless noted.
 | POST | `/api/tx/job` | add/update a message (JSON body, see `src/tx_gen.cpp`) |
 | POST | `/api/tx/delete?slot=`, `/api/tx/stop`, `/api/tx/mode?on=` | manage the generator |
 | GET | `/api/hub` | hub settings and devices |
-| POST | `/api/hub/config?on=&ssid=&pass=&ch=` | hub settings (restarts) |
+| POST | `/api/hub/config?on=&ssid=&pass=&ch=&share=` | hub settings, `share=1` internet sharing (restarts) |
 | POST | `/api/hub/ping?ip=` | latency from flipzero |
 
 SavvyCAN/GVRET: TCP port 23, discovery broadcast on UDP 17222.
@@ -320,13 +388,15 @@ SavvyCAN/GVRET: TCP port 23, discovery broadcast on UDP 17222.
 ## Project layout
 
 ```
-include/    pins.h, config.h, webui_html.h (the web UI, one page)
+include/    pins.h, config.h, webui_html.h (the web UI, one page),
+            mem_config.h (smaller Bluetooth / Wi-Fi buffers, force-included)
 src/        main.cpp, net (Wi-Fi + setup portal), hub, webui (files, OTA),
             can_bus (TWAI, demo bus, recording, replay), dbc, tx_gen,
-            gvret (SavvyCAN), screen, status_led, wifi_scan, ble_scan
+            gvret (SavvyCAN), dongle (USB drone link), screen, status_led, wifi_scan, ble_scan
 scripts/    ota.sh, reset_after_upload.py
+dongle/     flipzero_link.py, the cflib link driver for the USB dongle
 litewing-hub-patch/   LiteWing drone firmware patch for the hub
-partitions.csv        2 × 1.5 MB app slots (OTA) + 896 KB LittleFS
+partitions.csv        2 × 1.75 MB app slots (OTA) + 384 KB LittleFS
 ```
 
 ## Troubleshooting
@@ -336,6 +406,10 @@ partitions.csv        2 × 1.5 MB app slots (OTA) + 896 KB LittleFS
 | No serial port | hold BOOT while plugging in |
 | Board stays in download mode after flashing | use `pio run -t upload` (the post-upload script resets it) or press RESET |
 | Can't find flipzero away from home | join `flipzero-hub` and open http://192.168.43.1 (it starts 20 s after Wi-Fi is lost) |
+| Internet stops on the hub, then comes back | flipzero pings the router every 5 s and reconnects after 4 missed answers; `/api/wifi/log` shows when |
+| No internet on the hub | check the Wi-Fi tab says "sharing internet": flipzero itself must be online (its own Wi-Fi), and *share internet* ticked. Paused while the BLE scanner runs |
+| BLE scanner says "not enough memory" | something else is using RAM (many hub devices, a large DBC); stop other tools and try again |
+| `IncompatiblePlatform ... PlatformIO Core >=6.2` | upgrade PlatformIO (`brew upgrade platformio` or `pio upgrade`) |
 | Can't open the web UI from a Mac | a VPN may be capturing LAN traffic: enable "allow LAN access" (Tailscale) |
 | Wi-Fi won't connect | the Super Mini's antenna is weak, so TX power is limited to 8.5 dBm on purpose; move closer |
 | "No transceiver" with it wired | check 3V3/GND and CRX → GPIO7; CRX must idle high |

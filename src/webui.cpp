@@ -13,6 +13,8 @@
 #include <LittleFS.h>
 #include <Update.h>
 #include "esp_ota_ops.h"
+#include "esp_core_dump.h"
+#include "esp_system.h"
 #include "config.h"
 #include "net.h"
 #include "webui_html.h"
@@ -66,6 +68,53 @@ size_t fsFree() {
 
 // ---------- status ----------
 
+const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "restart requested";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "brownout (weak USB power)";
+    case ESP_RST_USB: return "USB";
+    default: return "other";
+  }
+}
+
+// GET /api/crash: the last crash stored in flash, for riscv32-esp-elf-addr2line
+void handleCrash() {
+  if (!webuiCheckAuth()) return;
+  esp_core_dump_summary_t *c = (esp_core_dump_summary_t *)calloc(1, sizeof(*c));
+  if (!c) return srv->send(503, "application/json", "{\"ok\":false,\"error\":\"Out of memory\"}");
+  if (esp_core_dump_image_check() != ESP_OK || esp_core_dump_get_summary(c) != ESP_OK) {
+    free(c);
+    return srv->send(200, "application/json", "{\"crash\":false}");
+  }
+  char reason[160] = "", b[12];
+  esp_core_dump_get_panic_reason(reason, sizeof(reason));
+  c->exc_task[sizeof(c->exc_task) - 1] = 0;
+  c->app_elf_sha256[sizeof(c->app_elf_sha256) - 1] = 0;
+  String j;
+  j.reserve(3200);
+  j = "{\"crash\":true,\"task\":\"" + jsonEscape(c->exc_task) + "\",\"reason\":\"" + jsonEscape(reason) + "\"";
+  j += ",\"elf\":\"" + jsonEscape((const char *)c->app_elf_sha256) + "\"";
+  snprintf(b, sizeof(b), "%08lx", (unsigned long)c->exc_pc);
+  j += ",\"pc\":\"" + String(b) + "\"";
+  snprintf(b, sizeof(b), "%08lx", (unsigned long)c->ex_info.ra);
+  j += ",\"ra\":\"" + String(b) + "\",\"stack\":\"";
+  for (uint32_t i = 0; i + 4 <= c->exc_bt_info.dump_size; i += 4) {
+    uint32_t w;
+    memcpy(&w, c->exc_bt_info.stackdump + i, 4);
+    if (w < 0x40380000 || w > 0x42800000) continue;  // keep code addresses only
+    snprintf(b, sizeof(b), "%08lx ", (unsigned long)w);
+    j += b;
+  }
+  j += "\"}";
+  free(c);
+  srv->send(200, "application/json", j);
+}
+
 void handleStatus() {
   if (!webuiCheckAuth()) return;
   const esp_partition_t *running = esp_ota_get_running_partition();
@@ -80,6 +129,7 @@ void handleStatus() {
   j += "\"ip\":\"" + netIp() + "\",";
   j += "\"rssi\":" + String(netState() == NetState::Connected ? netRssi() : 0) + ",";
   j += "\"uptime\":" + String(millis() / 1000) + ",";
+  j += "\"reset\":\"" + String(resetReason()) + "\",";
   j += "\"heap_free\":" + String(ESP.getFreeHeap()) + ",";
   j += "\"heap_min\":" + String(ESP.getMinFreeHeap()) + ",";
   j += "\"fs_ok\":" + String(fsMounted ? "true" : "false") + ",";
@@ -194,6 +244,8 @@ void handleOtaData() {
         break;
       }
       Serial.printf("Firmware update: %s, %u bytes\n", up.filename.c_str(), otaSize);
+      // The default gives up after a 5 s pause, which lost packets can cause on the hub
+      srv->client().setTimeout(20000);
       if (!Update.begin(otaSize > 0 ? otaSize : UPDATE_SIZE_UNKNOWN, U_FLASH)) {
         otaError = Update.errorString();
         break;
@@ -303,6 +355,7 @@ void webuiBegin(WebServer &server) {
   }
 
   server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/crash", HTTP_GET, handleCrash);
   server.on("/api/files", HTTP_GET, handleList);
   server.on("/api/files/upload", HTTP_POST, handleUploadDone, handleUploadData);
   server.on("/api/files/download", HTTP_GET, handleDownload);

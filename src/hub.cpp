@@ -4,12 +4,13 @@
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_netif_net_stack.h"
-#include "esp_netif_sta_list.h"
+#include "esp_wifi_ap_get_sta_list.h"
 #include "dhcpserver/dhcpserver.h"
 #include "lwip/etharp.h"
 #include "lwip/tcpip.h"
 #include "ping/ping_sock.h"
 #include "webui.h"
+#include "net.h"
 
 namespace {
 
@@ -25,6 +26,10 @@ String ssid, pass;
 int channel = 6;
 bool apUp = false;
 bool fallback = false;
+bool share = true;        // internet sharing (NAT) through the upstream Wi-Fi
+bool napt = false;
+bool sharePaused = false; // sharing paused while Bluetooth needs the memory
+uint32_t upstreamDns = 0; // DNS server of the upstream network (network order)
 
 // Clients (refreshed every 2 s from loop context)
 struct Client {
@@ -81,14 +86,14 @@ void arpWork(void *) {
 
 void refreshClients() {
   wifi_sta_list_t wl;
-  esp_netif_sta_list_t nl;
+  wifi_sta_mac_ip_list_t nl;
   memset(&wl, 0, sizeof(wl));
   memset(&nl, 0, sizeof(nl));
   if (esp_wifi_ap_get_sta_list(&wl) != ESP_OK) {
     clientCount = 0;
     return;
   }
-  esp_netif_get_sta_list(&wl, &nl);
+  esp_wifi_ap_get_sta_list_with_ip(&wl, &nl);
   int n = 0;
   for (int i = 0; i < wl.num && n < (int)(sizeof(clients) / sizeof(clients[0])); i++) {
     Client &c = clients[n++];
@@ -132,6 +137,10 @@ void handleStatus() {
   j += ",\"ip\":\"" + HUB_IP.toString() + "\",\"drone_ip\":\"192.168.43." + String(HUB_DRONE_IP_LAST) + "\"";
   j += ",\"drone\":" + String(hubHasDrone() ? "true" : "false");
   j += ",\"home_paused\":" + String(homePaused ? "true" : "false");
+  j += ",\"share\":" + String(share ? "true" : "false") + ",\"napt\":" + String(napt ? "true" : "false");
+  j += ",\"share_paused\":" + String(sharePaused ? "true" : "false");
+  j += ",\"internet\":" + String(napt && netLinkOk() ? "true" : "false");
+  if (napt) j += ",\"dns\":\"" + ipStr(upstreamDns ? upstreamDns : (uint32_t)IPAddress(8, 8, 8, 8)) + "\"";
   j += ",\"max\":" + String(HUB_MAX_CLIENTS) + ",\"clients\":[";
   for (int i = 0; i < clientCount; i++) {
     const Client &c = clients[i];
@@ -151,6 +160,7 @@ void handleConfig() {
   String s = srv->hasArg("ssid") ? srv->arg("ssid") : ssid;
   String p = srv->hasArg("pass") ? srv->arg("pass") : pass;
   int ch = srv->hasArg("ch") ? srv->arg("ch").toInt() : channel;
+  bool sh = srv->hasArg("share") ? srv->arg("share") == "1" : share;
   s.trim();
   if (s.isEmpty() || s.length() > 32) return sendError(400, "Network name must be 1-32 characters");
   if (p.length() && (p.length() < 8 || p.length() > 63))
@@ -160,7 +170,9 @@ void handleConfig() {
   prefs.putString("ssid", s);
   prefs.putString("pass", p);
   prefs.putInt("ch", ch);
-  Serial.printf("Hub: %s '%s' ch %d, restarting\n", on ? "ON" : "off", s.c_str(), ch);
+  prefs.putBool("share", sh);
+  Serial.printf("Hub: %s '%s' ch %d, sharing %s, restarting\n", on ? "ON" : "off", s.c_str(), ch,
+                sh ? "on" : "off");
   srv->send(200, "application/json", "{\"ok\":true,\"restart\":true}");
   delay(800);
   ESP.restart();
@@ -227,6 +239,7 @@ void hubBegin(WebServer &server) {
   ssid = prefs.getString("ssid", "flipzero-hub");
   pass = prefs.isKey("pass") ? prefs.getString("pass", "") : "flipzero";
   channel = prefs.getInt("ch", 6);
+  share = prefs.getBool("share", true);
   server.on("/api/hub", HTTP_GET, handleStatus);
   server.on("/api/hub/config", HTTP_POST, handleConfig);
   server.on("/api/hub/ping", HTTP_POST, handlePing);
@@ -241,16 +254,24 @@ void startAp() {
     Serial.println("Hub: could not start the network");
     return;
   }
-  // Gateway 0.0.0.0: nothing to route to yet (no internet sharing in this version)
-  WiFi.softAPConfig(HUB_IP, IPAddress(0, 0, 0, 0), HUB_MASK, HUB_DHCP_START);
-  // Don't offer a gateway or DNS server, so clients keep their other internet
   esp_netif_t *ap = apNetif();
-  if (ap) {
-    esp_netif_dhcps_stop(ap);
-    dhcps_offer_t off = 0;
-    esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_ROUTER_SOLICITATION_ADDRESS, &off, sizeof(off));
-    esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &off, sizeof(off));
-    esp_netif_dhcps_start(ap);
+  if (share) {
+    // Offer flipzero as gateway and the upstream DNS server; NAT does the rest
+    IPAddress dns(upstreamDns ? upstreamDns : (uint32_t)IPAddress(8, 8, 8, 8));
+    WiFi.softAPConfig(HUB_IP, HUB_IP, HUB_MASK, HUB_DHCP_START, dns);
+    napt = !sharePaused && WiFi.AP.enableNAPT(true);
+    Serial.printf("Hub: internet sharing %s, DNS %s\n", sharePaused ? "paused" : napt ? "on" : "FAILED",
+                  dns.toString().c_str());
+  } else {
+    // Local only: no gateway or DNS, so clients keep their other internet
+    WiFi.softAPConfig(HUB_IP, IPAddress(0, 0, 0, 0), HUB_MASK, HUB_DHCP_START);
+    if (ap) {
+      esp_netif_dhcps_stop(ap);
+      dhcps_offer_t off = 0;
+      esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_ROUTER_SOLICITATION_ADDRESS, &off, sizeof(off));
+      esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &off, sizeof(off));
+      esp_netif_dhcps_start(ap);
+    }
   }
   apUp = true;
   Serial.printf("Hub: '%s' on channel %d, flipzero at %s, drone expected at 192.168.43.%d\n", ssid.c_str(),
@@ -272,6 +293,7 @@ void hubStopFallback() {
   if (!fallback) return;
   WiFi.softAPdisconnect(true);
   apUp = false;
+  napt = false;
   fallback = false;
   clientCount = 0;
   homePaused = false;
@@ -306,6 +328,12 @@ int hubClientCount() { return apUp ? clientCount : 0; }
 
 bool hubHasDrone() { return apUp && droneSeenMs && millis() - droneSeenMs < 6000; }
 
+int hubDroneRssi() {
+  for (int i = 0; apUp && i < clientCount; i++)
+    if (clients[i].ip == (uint32_t)IPAddress(192, 168, 43, HUB_DRONE_IP_LAST)) return clients[i].rssi;
+  return 0;
+}
+
 String hubSsid() { return ssid; }
 
 String hubPassword() { return pass; }
@@ -313,3 +341,38 @@ String hubPassword() { return pass; }
 String hubIp() { return HUB_IP.toString(); }
 
 bool hubHomePaused() { return homePaused; }
+
+bool hubSharing() { return napt; }
+
+void hubPauseSharing(bool pause) {
+  if (pause == sharePaused) return;
+  sharePaused = pause;
+  if (!apUp || !share) return;
+  uint32_t before = ESP.getFreeHeap();
+  if (pause) {
+    WiFi.AP.enableNAPT(false);
+    napt = false;
+  } else {
+    napt = WiFi.AP.enableNAPT(true);
+  }
+  Serial.printf("Hub: internet sharing %s (%d bytes)\n", pause ? "paused" : "resumed",
+                (int)ESP.getFreeHeap() - (int)before);
+}
+
+void hubSetUpstreamDns(uint32_t dns) {
+  if (!dns || dns == upstreamDns) return;
+  upstreamDns = dns;
+  if (!apUp || !napt) return;
+  // New leases get the upstream network's DNS server
+  esp_netif_t *ap = apNetif();
+  if (!ap) return;
+  esp_netif_dns_info_t d = {};
+  d.ip.type = ESP_IPADDR_TYPE_V4;
+  d.ip.u_addr.ip4.addr = dns;
+  esp_netif_dhcps_stop(ap);
+  esp_netif_set_dns_info(ap, ESP_NETIF_DNS_MAIN, &d);
+  dhcps_offer_t on = OFFER_DNS;
+  esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &on, sizeof(on));
+  esp_netif_dhcps_start(ap);
+  Serial.printf("Hub: DNS for devices now %s\n", IPAddress(dns).toString().c_str());
+}

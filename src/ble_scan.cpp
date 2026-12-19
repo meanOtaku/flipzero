@@ -1,10 +1,14 @@
 #include "ble_scan.h"
 #include <NimBLEDevice.h>
 #include "webui.h"
+#include "hub.h"
 
 namespace {
 
-constexpr int MAX_DEVICES = 80;
+constexpr int MAX_DEVICES = 64;
+// Bluetooth needs ~43 KB while on. Start it only with this much free, so
+// Wi-Fi and the hub's internet sharing keep enough to work with.
+constexpr uint32_t BLE_NEEDS_HEAP = 66000;
 constexpr uint32_t FORGET_MS = 60000;        // drop devices not heard for this long
 constexpr uint32_t IDLE_STOP_MS = 20000;     // stop scanning when nobody polls
 constexpr uint32_t TRACK_IDLE_MS = 600000;   // finder keeps going 10 min without polls
@@ -23,7 +27,8 @@ struct Device {
 };
 
 WebServer *srv = nullptr;
-Device devices[MAX_DEVICES];
+Device *devices = nullptr;  // allocated only while Bluetooth is on
+String bleError;
 int deviceCount = 0;
 SemaphoreHandle_t lock = nullptr;
 
@@ -84,13 +89,14 @@ const char *serviceKind(uint16_t uuid) {
 
 const char *kindFromUuid(const NimBLEUUID &u) {
   if (u.bitSize() != 16) return nullptr;
-  return serviceKind(u.getNative()->u16.value);
+  const uint8_t *v = u.getValue();  // 16-bit UUID, little-endian
+  return serviceKind(v[0] | (v[1] << 8));
 }
 
 // ---------- scan callback (runs in the NimBLE task) ----------
 
-class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
-  void onResult(NimBLEAdvertisedDevice *d) override {
+class ScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice *d) override {
     std::string addr = d->getAddress().toString();
     uint32_t now = millis();
 
@@ -147,28 +153,63 @@ ScanCallbacks scanCallbacks;
 
 // ---------- scan control ----------
 
-void ensureBle() {
-  if (bleReady) return;
+bool ensureBle() {
+  if (bleReady) return true;
+  // Pause the hub's internet sharing: Bluetooth and NAT don't both fit in RAM
+  // with room left for Wi-Fi and the web UI
+  hubPauseSharing(true);
+  uint32_t freeHeap = ESP.getFreeHeap();
+  if (freeHeap < BLE_NEEDS_HEAP) {
+    hubPauseSharing(false);
+    bleError = "Not enough memory for Bluetooth (" + String(freeHeap / 1024) + " KB free, needs " +
+               String(BLE_NEEDS_HEAP / 1024) + " KB).";
+    Serial.println("BLE: " + bleError);
+    return false;
+  }
+  devices = (Device *)calloc(MAX_DEVICES, sizeof(Device));
+  if (!devices) {
+    hubPauseSharing(false);
+    bleError = "Out of memory";
+    return false;
+  }
+  deviceCount = 0;
+  bleError = "";
   NimBLEDevice::init("");
+  Serial.printf("BLE on, %u bytes free\n", ESP.getFreeHeap());
   NimBLEScan *scan = NimBLEDevice::getScan();
-  scan->setAdvertisedDeviceCallbacks(&scanCallbacks, true);  // want duplicates for live RSSI
+  scan->setScanCallbacks(&scanCallbacks, true);  // want duplicates for live RSSI
   scan->setActiveScan(true);   // ask for scan responses, which carry most names
   scan->setInterval(100);      // ms; listen 50% of the time to leave room for Wi-Fi
   scan->setWindow(50);
   scan->setMaxResults(0);      // we keep our own table
   bleReady = true;
-  Serial.println("BLE ready");
+  return true;
 }
 
-void startScan() {
-  ensureBle();
+// Turn Bluetooth off completely, giving its memory back
+void releaseBle() {
+  if (!bleReady) return;
+  NimBLEDevice::deinit(true);
+  bleReady = false;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  free(devices);
+  devices = nullptr;
+  deviceCount = 0;
+  xSemaphoreGive(lock);
+  Serial.printf("BLE off, %u bytes free\n", ESP.getFreeHeap());
+  hubPauseSharing(false);
+}
+
+bool startScan() {
+  if (!ensureBle()) return false;
   wantScan = true;
   lastPoll = millis();
   NimBLEScan *scan = NimBLEDevice::getScan();
   if (!scan->isScanning()) {
-    scan->start(0, nullptr, false);  // 0 = until stopped
-    Serial.println("BLE scan started");
+    bool ok = scan->start(0);  // 0 = until stopped
+    Serial.printf("BLE scan %s\n", ok ? "started" : "FAILED to start");
   }
+  return true;
 }
 
 void stopScan() {
@@ -178,6 +219,7 @@ void stopScan() {
     NimBLEDevice::getScan()->stop();
     Serial.println("BLE scan stopped");
   }
+  releaseBle();
 }
 
 void pruneOld() {
@@ -207,7 +249,10 @@ int levelFor(float rssi) {
 
 void handleStart() {
   if (!webuiCheckAuth()) return;
-  startScan();
+  if (!startScan()) {
+    srv->send(503, "application/json", "{\"ok\":false,\"error\":\"" + jsonEscape(bleError) + "\"}");
+    return;
+  }
   srv->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -222,7 +267,11 @@ void handleTrack() {
   trackAddr = srv->arg("addr");
   trackAddr.toLowerCase();
   if (!trackAddr.isEmpty()) {
-    startScan();
+    if (!startScan()) {
+      trackAddr = "";
+      srv->send(503, "application/json", "{\"ok\":false,\"error\":\"" + jsonEscape(bleError) + "\"}");
+      return;
+    }
     Serial.printf("Tracking %s\n", trackAddr.c_str());
   }
   srv->send(200, "application/json", "{\"ok\":true}");
@@ -234,7 +283,7 @@ void handleDevices() {
   pruneOld();
   uint32_t now = millis();
   String j;
-  j.reserve(4096);
+  j.reserve(96 + deviceCount * 200);  // sized to the list: memory is tight with BLE on
   j = "{\"scanning\":" + String(bleScanning() ? "true" : "false");
   j += ",\"track\":\"" + trackAddr + "\",\"devices\":[";
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -277,8 +326,9 @@ void bleScanUpdate() {
     return;
   }
   // The scan can end on its own (e.g. radio busy); restart it
+  if (!bleReady) return;
   NimBLEScan *scan = NimBLEDevice::getScan();
-  if (!scan->isScanning()) scan->start(0, nullptr, false);
+  if (!scan->isScanning()) scan->start(0);
 }
 
 bool bleScanning() { return bleReady && wantScan && NimBLEDevice::getScan()->isScanning(); }

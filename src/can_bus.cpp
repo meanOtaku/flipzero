@@ -50,7 +50,7 @@ struct Frame {
   uint8_t dlc;
   uint8_t data[8];
 };
-constexpr uint32_t RING = 512;
+constexpr uint32_t RING = 256;  // ~1 s at a busy 500 kbit/s bus; the readers poll faster
 Frame ring[RING];
 uint32_t nextSeq = 1;  // seq the next frame gets
 
