@@ -296,8 +296,11 @@ Notes:
 - flipzero stays on your home Wi-Fi while the hub runs. The hub then has to use
   the home Wi-Fi's channel, and the channel setting applies only when home Wi-Fi
   isn't connected.
-- While devices are on the hub and home Wi-Fi is down, flipzero stops
-  searching for home Wi-Fi so the drone link doesn't stutter.
+- While devices are on the hub and home Wi-Fi is down, flipzero doesn't search
+  other channels, so the drone link doesn't stutter. If the hub is on the
+  router's channel, it listens there every 15 s and reconnects when it hears
+  the router. Otherwise it waits until the hub is empty. The display shows
+  "drone OK, home WiFi off" meanwhile.
 - Up to 8 devices.
 - Range is limited by the Super Mini's small antenna: keep flipzero close.
 - ESP-NOW controllers must use the hub's channel.
@@ -332,7 +335,7 @@ uri = "flipzero://"        # was "udp://192.168.43.42:2390"
   doesn't restart flipzero. **Serial monitors and flashing tools can**, so don't
   open one while flying.
 - flipzero is powered by this cable: unplugging it cuts the drone's link.
-- While a program is connected, flipzero doesn't reconnect a silent home Wi-Fi,
+- While a program is connected, flipzero doesn't reconnect to home Wi-Fi,
   because that would disturb the drone's link.
 - Measured with a LiteWing close by: 18-22 ms typical round trip, 73 ms worst;
   0-11% of 50 Hz telemetry samples lost, less with home Wi-Fi disconnected.

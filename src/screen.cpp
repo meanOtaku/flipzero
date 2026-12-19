@@ -180,8 +180,11 @@ void screenUpdate() {
     smallLine(25, hubSsid());
     smallLine(37, hubPassword().length() ? "pass: " + hubPassword() : String("open network"));
     smallLine(49, hubIp() + (hubHasDrone() ? "  drone" : ""));
-    smallLine(62, String(n) + (n == 1 ? " device" : " devices") +
-                      (hubHomePaused() ? "  home paused" : netState() == NetState::Connecting ? "  home..." : ""));
+    if (hubHomePaused())
+      smallLine(62, String(hubHasDrone() ? "drone OK" : "hub OK") + ", home WiFi off");
+    else
+      smallLine(62, String(n) + (n == 1 ? " device" : " devices") +
+                        (netState() == NetState::Connecting ? "  home..." : ""));
     oled.sendBuffer();
     return;
   }

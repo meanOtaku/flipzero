@@ -1,6 +1,7 @@
 #include "net.h"
 #include <WiFi.h>
 #include "ping/ping_sock.h"
+#include "esp_wifi.h"
 #include "dongle.h"  // no reconnects while flying: they hop channels
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -58,6 +59,57 @@ void netLog(const char *fmt, ...) {
 void beginHome() {
   WiFi.begin(savedSsid.c_str(), savedPass.c_str());
   lastBegin = millis();
+}
+
+// ---------- quiet reconnect ----------
+// With devices on the hub, a normal search would hop channels and interrupt
+// them. But if the hub is already on the router's channel, listen there only,
+// and connect only if the router is heard: WiFi.begin() with a channel would
+// still go on to the other channels when the router is missing.
+constexpr uint32_t QUIET_RETRY_MS = 15000;
+int homeChannel = 0;             // remembered in prefs
+bool quietScan = false, quietTried = false;
+uint32_t lastQuiet = 0;
+
+void rememberHomeChannel() {
+  int ch = WiFi.channel();
+  if (ch < 1 || ch == homeChannel) return;
+  homeChannel = ch;
+  prefs.putInt("homech", ch);
+}
+
+void quietReconnect() {
+  if (quietScan) {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING && millis() - lastQuiet < 5000) return;
+    quietScan = false;
+    int best = -1;
+    for (int i = 0; i < n; i++)
+      if (WiFi.SSID(i) == savedSsid && WiFi.channel(i) == homeChannel &&
+          (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best)))
+        best = i;
+    if (best >= 0 && !dongleActive()) {
+      uint8_t bssid[6];
+      memcpy(bssid, WiFi.BSSID(best), 6);
+      netLog("home Wi-Fi heard on ch %d, reconnecting", homeChannel);
+      WiFi.begin(savedSsid.c_str(), savedPass.c_str(), homeChannel, bssid);
+      lastBegin = millis();
+    }
+    WiFi.scanDelete();
+    return;
+  }
+  // The first attempt comes soon (the drone may just have joined before home
+  // Wi-Fi was up), later ones every 15 s. None while a program is flying, and
+  // none in fallback, where reconnecting would switch the hub off.
+  if (millis() - lastQuiet < (quietTried ? QUIET_RETRY_MS : 3000)) return;
+  uint8_t ch = 0;
+  wifi_second_chan_t second;
+  if (dongleActive() || hubFallback() || !homeChannel || wifiScanSummary().scanning ||
+      esp_wifi_get_channel(&ch, &second) != ESP_OK || ch != homeChannel)
+    return;
+  lastQuiet = millis();
+  quietTried = true;
+  quietScan = WiFi.scanNetworks(true, false, false, 120, homeChannel, savedSsid.c_str()) == WIFI_SCAN_RUNNING;
 }
 
 // The web server needs the network stack, which exists only after WiFi.mode()
@@ -281,6 +333,8 @@ void startHubOnly() {
 // The hub asks to stop/restart the home Wi-Fi search (channel hopping)
 void pauseHome() {
   netLog("home Wi-Fi search paused");
+  quietTried = false;
+  lastQuiet = millis();
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
 }
@@ -356,6 +410,7 @@ void onConnected() {
   if (hubFallback()) hubStopFallback();
   hubSetUpstreamDns((uint32_t)WiFi.dnsIP(0));
   everConnected = true;
+  rememberHomeChannel();
   netLog("connected: %s, %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
   if (!mdnsStarted && MDNS.begin(DEVICE_NAME)) {
     MDNS.addService("http", "tcp", 80);
@@ -377,6 +432,7 @@ void netBegin() {
   WiFi.useStaticBuffers(true);
 
   prefs.begin("wifi", false);
+  homeChannel = prefs.getInt("homech", 0);
   if (prefs.isKey("ssid")) {
     savedSsid = prefs.getString("ssid", "");
     savedPass = prefs.isKey("pass") ? prefs.getString("pass", "") : "";
@@ -444,6 +500,15 @@ void netUpdate() {
   }
 
   bool up = WiFi.status() == WL_CONNECTED && !homeBlocked();
+  // With devices on the hub, don't let the Wi-Fi library search by itself
+  // after a dropout; hubUpdate() and quietReconnect() take over
+  static bool autoOn = true;
+  if (up && autoOn != (hubClientCount() == 0)) {
+    autoOn = !autoOn;
+    WiFi.setAutoReconnect(autoOn);
+  }
+  if (!up && state == NetState::Connecting && hubHomePaused() && !homeBlocked() && !savedSsid.isEmpty())
+    quietReconnect();
   if (state == NetState::Connecting) {
     if (up) {
       onConnected();

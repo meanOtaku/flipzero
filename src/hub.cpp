@@ -312,7 +312,9 @@ void hubUpdate() {
   refreshClients();
   // Searching for home Wi-Fi hops channels, which would interrupt the hub.
   // Only search while nobody is on the hub.
+  // (net.cpp still reconnects quietly when the router is on the hub's channel.)
   bool homeUp = WiFi.status() == WL_CONNECTED;
+  if (homeUp) homePaused = false;
   if (clientCount > 0 && !homeUp && !homePaused && pauseHome) {
     homePaused = true;
     Serial.println("Hub: devices connected, pausing home Wi-Fi search");

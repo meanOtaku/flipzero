@@ -285,7 +285,7 @@ async function loadHub(){
     const ch=$('h-ch');if(!ch.options.length)for(let i=1;i<=13;i++){const o=document.createElement('option');o.value=i;o.textContent=i;ch.append(o)}
     if(!hLoaded){$('h-on').checked=h.on;$('h-ssid').value=h.ssid;$('h-pass').value=h.pass;ch.value=h.ch_setting;$('h-share').checked=h.share;hLoaded=true}
     $('h-state').textContent=h.up?(h.fallback?'Fallback hub · '+h.ssid:'Hub on · '+h.ssid):'Hub off';$('h-state').className=h.up?'pill ok':'pill';
-    $('h-info').textContent=h.up?h.clients.length+' of '+h.max+' devices · channel '+h.ch+(h.drone?' · drone answering at '+h.drone_ip:' · no drone at '+h.drone_ip)+(h.share_paused?' · internet sharing paused while the BLE scanner runs':h.napt?(h.internet?' · sharing internet':' · sharing on, no upstream Wi-Fi'):' · local only')+(h.home_paused?' · home Wi-Fi search paused while devices are connected':''):'';
+    $('h-info').textContent=h.up?h.clients.length+' of '+h.max+' devices · channel '+h.ch+(h.drone?' · drone answering at '+h.drone_ip:' · no drone at '+h.drone_ip)+(h.share_paused?' · internet sharing paused while the BLE scanner runs':h.napt?(h.internet?' · sharing internet':' · sharing on, no upstream Wi-Fi'):' · local only')+(h.home_paused?' · home Wi-Fi off; reconnects when it can without disturbing the hub':''):'';
     const tb=$('h-list');
     if(!h.clients.length){tb.innerHTML='<tr><td colspan="5" class="muted">No devices connected</td></tr>';return}
     // keep latency cells between refreshes
